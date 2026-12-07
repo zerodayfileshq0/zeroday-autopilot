@@ -20,6 +20,55 @@ if (!process.env.GEMINI_API_KEY) {
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const ttsAi = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, apiVersion: 'v1beta' });
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function runWithRetryAndFallback(models, label, fn) {
+  let lastErr;
+  for (const model of models) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        console.log(`  -> Trying ${label} with ${model} (attempt ${attempt}/3)...`);
+        return await fn(model);
+      } catch (err) {
+        lastErr = err;
+        const status = err?.status || err?.code || '';
+        const msg = String(err?.message || err);
+        const retryable = status === 503 || status === 429 || status === 500 || /503|429|UNAVAILABLE|high demand|overloaded|fetch failed/i.test(msg);
+        console.warn(`  !! ${model} failed (attempt ${attempt}/3): ${msg.slice(0, 180)}`);
+        if (!retryable) break;
+        if (attempt < 3) {
+          const waitSec = attempt * 8;
+          console.log(`  -> Waiting ${waitSec}s before retry...`);
+          await sleep(waitSec * 1000);
+        }
+      }
+    }
+    console.log(`  -> Switching to next fallback model for ${label}...`);
+  }
+  throw lastErr;
+}
+
+function ensureWavBuffer(rawBuf, sampleRate = 24000) {
+  if (rawBuf.length >= 4 && rawBuf.subarray(0, 4).toString('ascii') === 'RIFF') {
+    return rawBuf;
+  }
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + rawBuf.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(rawBuf.length, 40);
+  return Buffer.concat([header, rawBuf]);
+}
+
 function writeSrtFromText(scriptText, durationSec, srtPath) {
   const words = scriptText.replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim().split(' ');
   const chunks = [];
@@ -89,52 +138,62 @@ async function uploadMp4ToGitHubRelease(mp4Path, title) {
 async function main() {
   console.log(`[1/5] Generating course-aligned topic, script & SEO for ${CHANNEL_NAME}...`);
   const isShort = VIDEO_FORMAT !== 'long-16x9';
-  const planRes = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: `You are the autonomous 24/7 showrunner for faceless channel "${CHANNEL_NAME}" (${CHANNEL_HANDLE}) in niche: ${CHANNEL_NICHE}.
+  const planRes = await runWithRetryAndFallback(
+    ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+    'script-and-seo',
+    (model) =>
+      ai.models.generateContent({
+        model,
+        contents: `You are the autonomous 24/7 showrunner for faceless channel "${CHANNEL_NAME}" (${CHANNEL_HANDLE}) in niche: ${CHANNEL_NICHE}.
 Follow the 5-Hour YouTube Automation Course formula: immediate 0-5s tension hook (no "Welcome back"), open curiosity loop, concrete real numbers, punchy CTA mentioning ${CHANNEL_HANDLE}.
 ${CUSTOM_TOPIC ? `Focus topic: ${CUSTOM_TOPIC}` : 'Autonomously pick ONE high-CTR breakout true-story topic with strong global Tier-1 appeal.'}
 Format: ${isShort ? '45-second vertical Short/Reel (~105 crisp spoken words)' : '60-second 16:9 YouTube feature (~145 crisp spoken words)'}.
 Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words), script (clean spoken narration only), description (2 paragraphs + hashtags), tags (10 items), hashtags (5 items starting with #), tiktokCaption, instagramCaption, facebookCaption.`,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          title: { type: Type.STRING },
-          thumbnailText: { type: Type.STRING },
-          script: { type: Type.STRING },
-          description: { type: Type.STRING },
-          tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-          hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
-          tiktokCaption: { type: Type.STRING },
-          instagramCaption: { type: Type.STRING },
-          facebookCaption: { type: Type.STRING },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              thumbnailText: { type: Type.STRING },
+              script: { type: Type.STRING },
+              description: { type: Type.STRING },
+              tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              tiktokCaption: { type: Type.STRING },
+              instagramCaption: { type: Type.STRING },
+              facebookCaption: { type: Type.STRING },
+            },
+            required: ['title', 'thumbnailText', 'script', 'description', 'tags', 'hashtags', 'tiktokCaption', 'instagramCaption', 'facebookCaption'],
+          },
         },
-        required: ['title', 'thumbnailText', 'script', 'description', 'tags', 'hashtags', 'tiktokCaption', 'instagramCaption', 'facebookCaption'],
-      },
-    },
-  });
+      })
+  );
 
   const pkg = JSON.parse(planRes.text);
   fs.writeFileSync(path.join(OUT_DIR, 'metadata.json'), JSON.stringify(pkg, null, 2));
   console.log('Selected Topic:', pkg.title);
 
-  console.log('[2/5] Synthesizing studio voiceover via Gemini 3.8 Flash TTS...');
-  const ttsRes = await ttsAi.models.generateContent({
-    model: 'gemini-3.8-flash-tts',
-    contents: [{ role: 'user', parts: [{ text: pkg.script.slice(0, 1800) }] }],
-    config: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: { prebuiltVoiceConfig: { voiceName: VOICE_NAME } },
-      },
-    },
-  });
+  console.log('[2/5] Synthesizing studio voiceover via Gemini 3.8 TTS...');
+  const ttsRes = await runWithRetryAndFallback(
+    ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'],
+    'studio-voiceover',
+    (model) =>
+      ttsAi.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts: [{ text: pkg.script.slice(0, 1800) }] }],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: VOICE_NAME } },
+          },
+        },
+      })
+  );
   const audioBase64 = ttsRes.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data)?.inlineData?.data;
   if (!audioBase64) throw new Error('Gemini TTS returned no audio data.');
   const wavPath = path.join(OUT_DIR, 'voiceover.wav');
-  fs.writeFileSync(wavPath, Buffer.from(audioBase64, 'base64'));
+  fs.writeFileSync(wavPath, ensureWavBuffer(Buffer.from(audioBase64, 'base64')));
 
   const durationSec = parseFloat(
     execFileSync('ffprobe', [
@@ -148,7 +207,7 @@ Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words),
 
   const mp4Path = path.join(OUT_DIR, 'zeroday-video.mp4');
   const dims = isShort ? '1080x1920' : '1920x1080';
-  const safeTitle = pkg.thumbnailText.replace(/[:'\\]/g, '').toUpperCase();
+  const safeTitle = pkg.thumbnailText.replace(/[:'"\\%]/g, '').toUpperCase().slice(0, 32);
 
   const bgImage = path.resolve('assets/bg.jpg');
   const hasBg = fs.existsSync(bgImage);
@@ -159,9 +218,9 @@ Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words),
   const vf = [
     hasBg ? `scale=${dims}:force_original_aspect_ratio=increase,crop=${dims},eq=brightness=-0.12:contrast=1.1` : 'null',
     `drawbox=x=0:y=${isShort ? 160 : 80}:w=iw:h=10:color=#DC2626@0.9:t=fill`,
-    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='${safeTitle}':fontcolor=white:fontsize=${isShort ? 66 : 74}:x=(w-text_w)/2:y=${isShort ? 220 : 120}`,
-    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='${CHANNEL_HANDLE}':fontcolor=#94A3B8:fontsize=28:x=(w-text_w)/2:y=h-90`,
-    `subtitles=${srtPath}:force_style='FontName=DejaVu Sans,FontSize=${isShort ? 16 : 20},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Alignment=2,MarginV=${isShort ? 75 : 44}'`,
+    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:text='${safeTitle}':fontcolor=white:fontsize=${isShort ? 64 : 72}:x=(w-text_w)/2:y=${isShort ? 220 : 120}`,
+    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:expansion=none:text='${CHANNEL_HANDLE}':fontcolor=#94A3B8:fontsize=28:x=(w-text_w)/2:y=h-90`,
+    `subtitles=output/captions.srt:force_style='FontName=DejaVu Sans,FontSize=${isShort ? 16 : 20},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Alignment=2,MarginV=${isShort ? 75 : 44}'`,
   ].join(',');
 
   // Uses -movflags +faststart & 48kHz AAC stereo so Instagram Reels, YouTube & TikTok accept it cleanly
