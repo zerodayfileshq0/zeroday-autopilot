@@ -2,8 +2,10 @@ name: "TubeForge 24/7 Autopilot — ZeroDay Files"
 
 on:
   schedule:
-    # Daily Short + Tue/Fri Long Feature at 18:00 PKT (13:00 UTC)
+    # Daily Viral Short/Reel (7/week): Daily Short + Tue/Fri Long Feature at 18:00 PKT (13:00 UTC)
     - cron: '0 13 * * *'
+    # Twice-Weekly High-RPM Long Feature (Tue & Fri, +2h): 16:9 Deep-Dive
+    - cron: '0 15 * * 2,5'
   workflow_dispatch:
     inputs:
       custom_topic:
@@ -47,12 +49,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
+          LONG_CRON: "0 15 * * 2,5"
           CHANNEL_NAME: "ZeroDay Files"
           CHANNEL_HANDLE: "@ZeroDayFilesHQ"
           CHANNEL_NICHE: "True-Crime Cyber Heists, Corporate Data Breaches & Digital Forensics"
           VOICE_NAME: "Charon"
           TARGET_PLATFORMS: "youtube,tiktok,instagram,facebook"
-          DEFAULT_VISIBILITY: "unlisted"
+          DEFAULT_VISIBILITY: "public"
           CUSTOM_TOPIC: ${{ github.event.inputs.custom_topic }}
           VIDEO_FORMAT: ${{ github.event.inputs.format }}
         run: node scripts/autopilot.mjs
