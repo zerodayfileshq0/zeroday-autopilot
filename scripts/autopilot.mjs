@@ -4,7 +4,10 @@ import { execFileSync } from 'node:child_process';
 import { GoogleGenAI, Type } from '@google/genai';
 
 const OUT_DIR = path.resolve('output');
-fs.mkdirSync(OUT_DIR, { recursive: true });
+const MEDIA_DIR = path.join(OUT_DIR, 'evidence');
+const CLIPS_DIR = path.join(OUT_DIR, 'clips');
+fs.mkdirSync(MEDIA_DIR, { recursive: true });
+fs.mkdirSync(CLIPS_DIR, { recursive: true });
 
 const CHANNEL_NAME = process.env.CHANNEL_NAME || "ZeroDay Files";
 const CHANNEL_HANDLE = process.env.CHANNEL_HANDLE || "@ZeroDayFilesHQ";
@@ -24,7 +27,30 @@ if (!process.env.GEMINI_API_KEY) {
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const ttsAi = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, apiVersion: 'v1beta' });
 
+const WIKI_UA = `TubeForgeDocumentaryEngine/2.0 (${CHANNEL_HANDLE}; automated documentary research)`;
+const FALLBACK_EVIDENCE_QUERIES = [
+  'server room data center rack',
+  'Wall Street New York financial district night',
+  'cybersecurity computer code screen terminal',
+  'bank vault security steel door',
+  'FBI headquarters Washington building',
+  'courtroom gavel justice law',
+  'fiber optic network cables hardware',
+  'stock exchange trading floor',
+  'surveillance security camera night',
+  'cryptocurrency bitcoin hardware ledger',
+];
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function sanitizeDrawtext(str, maxLen = 40) {
+  return String(str || '')
+    .replace(/[^a-zA-Z0-9 .,#&$/+\-_|()]/g, '')
+    .replace(/[:'"\\%]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
 
 async function runWithRetryAndFallback(models, label, fn) {
   let lastErr;
@@ -68,6 +94,87 @@ async function fetchRecentReleaseTitles() {
   }
 }
 
+async function searchWikimediaEvidence(query, usedUrls) {
+  const cleanQ = String(query || '').replace(/[^a-zA-Z0-9 -]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleanQ) return null;
+
+  // 1) Try Wikipedia lead documentary photograph first (best for real banks, people, landmarks, incidents)
+  try {
+    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(cleanQ)}&gsrlimit=4&prop=pageimages&piprop=thumbnail|original&pithumbsize=1600&format=json`;
+    const res = await fetch(wikiUrl, { headers: { 'User-Agent': WIKI_UA } });
+    if (res.ok) {
+      const data = await res.json();
+      const pages = Object.values(data?.query?.pages || {});
+      for (const p of pages) {
+        const src = p?.thumbnail?.source || p?.original?.source;
+        const w = p?.thumbnail?.width || p?.original?.width || 0;
+        if (src && w >= 500 && /\.(jpe?g|png)(\?|$)/i.test(src) && !/logo|icon|flag|map|coat_of_arms|svg/i.test(src) && !usedUrls.has(src)) {
+          return { url: src, credit: p.title || cleanQ };
+        }
+      }
+    }
+  } catch {}
+
+  // 2) Search Wikimedia Commons real archival photography
+  try {
+    const commonsUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent('filetype:bitmap ' + cleanQ)}&gsrnamespace=6&gsrlimit=10&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=1600&format=json`;
+    const res = await fetch(commonsUrl, { headers: { 'User-Agent': WIKI_UA } });
+    if (res.ok) {
+      const data = await res.json();
+      const pages = Object.values(data?.query?.pages || {});
+      for (const p of pages) {
+        const info = p?.imageinfo?.[0];
+        if (!info) continue;
+        const mime = String(info.mime || '');
+        const src = info.thumburl || info.url;
+        const w = info.thumbwidth || info.width || 0;
+        const h = info.thumbheight || info.height || 0;
+        if (
+          (mime === 'image/jpeg' || mime === 'image/png') &&
+          src && w >= 600 && h >= 400 &&
+          !/logo|icon|flag|symbol|diagram|chart|signature|portrait_placeholder/i.test(p.title || '') &&
+          !usedUrls.has(src)
+        ) {
+          return { url: src, credit: String(p.title || cleanQ).replace(/^File:/i, '') };
+        }
+      }
+    }
+  } catch {}
+
+  return null;
+}
+
+async function downloadEvidenceImage(scene, index, usedUrls) {
+  const candidates = [
+    scene.searchQuery,
+    scene.fallbackQuery,
+    FALLBACK_EVIDENCE_QUERIES[index % FALLBACK_EVIDENCE_QUERIES.length],
+    FALLBACK_EVIDENCE_QUERIES[(index + 3) % FALLBACK_EVIDENCE_QUERIES.length],
+  ].filter(Boolean);
+
+  for (const query of candidates) {
+    const found = await searchWikimediaEvidence(query, usedUrls);
+    if (!found) continue;
+    try {
+      const imgRes = await fetch(found.url, { headers: { 'User-Agent': WIKI_UA } });
+      if (!imgRes.ok) continue;
+      const buf = Buffer.from(await imgRes.arrayBuffer());
+      if (buf.length < 12000) continue;
+      const ext = found.url.toLowerCase().includes('.png') ? 'png' : 'jpg';
+      const outPath = path.join(MEDIA_DIR, `scene_${index}.${ext}`);
+      fs.writeFileSync(outPath, buf);
+      // Verify image decodes cleanly in FFprobe before using it in render
+      execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', outPath]);
+      usedUrls.add(found.url);
+      console.log(`  [Evidence ${index + 1}] Real photo downloaded: ${found.credit.slice(0, 60)}`);
+      return outPath;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 function ensureWavBuffer(rawBuf, sampleRate = 24000) {
   if (rawBuf.length >= 4 && rawBuf.subarray(0, 4).toString('ascii') === 'RIFF') {
     return rawBuf;
@@ -89,24 +196,168 @@ function ensureWavBuffer(rawBuf, sampleRate = 24000) {
   return Buffer.concat([header, rawBuf]);
 }
 
-function writeSrtFromText(scriptText, durationSec, srtPath) {
-  const words = scriptText.replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim().split(' ');
+function writeSrtFromScenes(scenes, totalDurationSec, srtPath) {
+  const allWords = scenes
+    .map((s) => String(s.narration || '').replace(/\[[^\]]*\]/g, ' '))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean);
   const chunks = [];
-  for (let i = 0; i < words.length; i += 5) {
-    chunks.push(words.slice(i, i + 5).join(' '));
+  for (let i = 0; i < allWords.length; i += 4) {
+    chunks.push(allWords.slice(i, i + 4).join(' '));
   }
-  const step = Math.max(1.1, durationSec / Math.max(1, chunks.length));
+  const step = Math.max(0.85, totalDurationSec / Math.max(1, chunks.length));
   const fmt = (s) => {
-    const h = String(Math.floor(s / 3600)).padStart(2, '0');
-    const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
-    const sec = String(Math.floor(s % 60)).padStart(2, '0');
-    const ms = String(Math.floor((s % 1) * 1000)).padStart(3, '0');
+    const clamped = Math.max(0, s);
+    const h = String(Math.floor(clamped / 3600)).padStart(2, '0');
+    const m = String(Math.floor((clamped % 3600) / 60)).padStart(2, '0');
+    const sec = String(Math.floor(clamped % 60)).padStart(2, '0');
+    const ms = String(Math.floor((clamped % 1) * 1000)).padStart(3, '0');
     return `${h}:${m}:${sec},${ms}`;
   };
   const body = chunks
-    .map((line, i) => `${i + 1}\n${fmt(i * step)} --> ${fmt((i + 1) * step)}\n${line}\n`)
+    .map((line, i) => `${i + 1}\n${fmt(i * step)} --> ${fmt(Math.min(totalDurationSec, (i + 1) * step))}\n${line}\n`)
     .join('\n');
   fs.writeFileSync(srtPath, body, 'utf8');
+}
+
+function renderDocumentarySceneClip({ imagePath, scene, index, durationSec, isShort, headline }) {
+  const outW = isShort ? 1080 : 1920;
+  const outH = isShort ? 1920 : 1080;
+  const preW = Math.round(outW * 1.18);
+  const preH = Math.round(outH * 1.18);
+  const fps = 30;
+  const frames = Math.max(30, Math.round(durationSec * fps));
+  const clipPath = path.join(CLIPS_DIR, `clip_${index}.mp4`);
+
+  const motion = scene.motion || ['zoom-in', 'pan-right', 'zoom-out', 'pan-left'][index % 4];
+  let zExpr = `min(zoom+0.0009,1.12)`;
+  let xExpr = `iw/2-(iw/zoom/2)`;
+  let yExpr = `ih/2-(ih/zoom/2)`;
+  if (motion === 'zoom-out') {
+    zExpr = `max(1.12-0.0009*on,1.0)`;
+  } else if (motion === 'pan-right') {
+    zExpr = `1.10`;
+    xExpr = `min((iw-iw/zoom)*on/${frames},iw-iw/zoom)`;
+  } else if (motion === 'pan-left') {
+    zExpr = `1.10`;
+    xExpr = `max((iw-iw/zoom)*(1-on/${frames}),0)`;
+  }
+
+  const evidenceTag = sanitizeDrawtext(scene.evidenceTag || `EXHIBIT 0${index + 1} // VERIFIED RECORD`, 34).toUpperCase();
+  const statText = sanitizeDrawtext(scene.statCallout || '', 22).toUpperCase();
+  const hookText = index === 0 ? sanitizeDrawtext(headline, 28).toUpperCase() : '';
+  const handleSafe = sanitizeDrawtext(CHANNEL_HANDLE, 28);
+
+  const filters = [];
+  if (imagePath) {
+    filters.push(
+      `scale=${preW}:${preH}:force_original_aspect_ratio=increase`,
+      `crop=${preW}:${preH}`,
+      `zoompan=z='${zExpr}':x='${xExpr}':y='${yExpr}':d=${frames}:s=${outW}x${outH}:fps=${fps}`,
+      `eq=contrast=1.10:saturation=0.76:brightness=-0.08`,
+      `vignette=PI/4.2`,
+      `noise=alls=5:allf=t+u`
+    );
+  } else {
+    filters.push(`noise=alls=7:allf=t+u`, `vignette=PI/4`);
+  }
+
+  // Documentary dark cinematic header & lower gradient bands for human-edited readability
+  const topBarH = isShort ? 260 : 140;
+  const botBarH = isShort ? 520 : 250;
+  filters.push(
+    `drawbox=x=0:y=0:w=iw:h=${topBarH}:color=black@0.58:t=fill`,
+    `drawbox=x=0:y=ih-${botBarH}:w=iw:h=${botBarH}:color=black@0.62:t=fill`,
+    `drawbox=x=${isShort ? 54 : 72}:y=${isShort ? 132 : 54}:w=10:h=44:color=#DC2626@0.95:t=fill`,
+    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf:expansion=none:text='${evidenceTag}':fontcolor=#F8FAFC:fontsize=${isShort ? 26 : 24}:x=${isShort ? 78 : 96}:y=${isShort ? 142 : 64}`,
+    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf:expansion=none:text='REC | ${handleSafe}':fontcolor=#CBD5E1@0.85:fontsize=${isShort ? 22 : 20}:x=w-text_w-${isShort ? 54 : 72}:y=${isShort ? 76 : 66}`
+  );
+
+  if (hookText) {
+    filters.push(
+      `drawbox=x=${isShort ? 54 : 180}:y=${isShort ? 280 : 180}:w=iw-${isShort ? 108 : 360}:h=${isShort ? 116 : 112}:color=black@0.72:t=fill`,
+      `drawbox=x=${isShort ? 54 : 180}:y=${isShort ? 280 : 180}:w=iw-${isShort ? 108 : 360}:h=6:color=#DC2626@0.95:t=fill`,
+      `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:text='${hookText}':fontcolor=white:fontsize=${isShort ? 54 : 62}:x=(w-text_w)/2:y=${isShort ? 314 : 210}`
+    );
+  } else if (statText) {
+    const statY = isShort ? 310 : 195;
+    filters.push(
+      `drawbox=x=${isShort ? 54 : 72}:y=${statY}:w=${isShort ? 440 : 420}:h=84:color=#0F172A@0.82:t=fill`,
+      `drawbox=x=${isShort ? 54 : 72}:y=${statY}:w=8:h=84:color=#DC2626@0.95:t=fill`,
+      `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:text='${statText}':fontcolor=#F8FAFC:fontsize=${isShort ? 46 : 44}:x=${isShort ? 80 : 98}:y=${statY + 19}`
+    );
+  }
+
+  const inputArgs = imagePath
+    ? ['-i', imagePath]
+    : ['-f', 'lavfi', '-i', `color=c=#0B1120:s=${outW}x${outH}:r=${fps}:d=${durationSec.toFixed(2)}`];
+
+  execFileSync('ffmpeg', [
+    '-y', ...inputArgs,
+    '-vf', filters.join(','),
+    '-t', durationSec.toFixed(2),
+    '-r', String(fps),
+    '-video_track_timescale', '30000',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p',
+    '-an',
+    clipPath,
+  ], { stdio: 'pipe' });
+
+  return clipPath;
+}
+
+function assembleDocumentaryMaster({ clipPaths, clipDurations, wavPath, srtPath, totalDurationSec, isShort, mp4Path }) {
+  const xfadeDur = 0.35;
+  const inputArgs = [];
+  for (const cp of clipPaths) {
+    inputArgs.push('-i', cp);
+  }
+  const voiceIdx = clipPaths.length;
+  inputArgs.push('-i', wavPath);
+
+  // Build smooth crossfade chain across all documentary scenes
+  const vFilters = [];
+  let currentLabel = '[0:v]';
+  let elapsed = clipDurations[0];
+  for (let i = 1; i < clipPaths.length; i++) {
+    const offset = Math.max(0.1, elapsed - xfadeDur);
+    const nextOut = i === clipPaths.length - 1 ? '[vxf]' : `[vx${i}]`;
+    vFilters.push(`${currentLabel}[${i}:v]xfade=transition=fade:duration=${xfadeDur}:offset=${offset.toFixed(2)}${nextOut}`);
+    currentLabel = nextOut;
+    elapsed = offset + clipDurations[i];
+  }
+  const videoBeforeSubs = clipPaths.length === 1 ? '[0:v]' : '[vxf]';
+  const subStyle = `FontName=DejaVu Sans,Bold=1,FontSize=${isShort ? 17 : 20},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H90000000,BorderStyle=1,Outline=2.5,Shadow=1,Alignment=2,MarginV=${isShort ? 78 : 42}`;
+  vFilters.push(`${videoBeforeSubs}subtitles=output/captions.srt:force_style='${subStyle}'[vout]`);
+
+  // Subtle dark investigative underscore drone mixed quietly (-24dB) under broadcast-normalized voiceover
+  const durStr = totalDurationSec.toFixed(2);
+  const fadeOutStart = Math.max(0, totalDurationSec - 2.2).toFixed(2);
+  const aFilters = [
+    `sine=frequency=55:sample_rate=48000:duration=${durStr},volume=0.055[d1]`,
+    `sine=frequency=82.41:sample_rate=48000:duration=${durStr},volume=0.035[d2]`,
+    `anoisesrc=color=brown:sample_rate=48000:duration=${durStr},lowpass=f=220,volume=0.045[d3]`,
+    `[d1][d2][d3]amix=inputs=3:normalize=0,afade=t=in:st=0:d=1.5,afade=t=out:st=${fadeOutStart}:d=2.0[bed]`,
+    `[${voiceIdx}:a]aresample=48000,highpass=f=75,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,volume=1.35[vox]`,
+    `[vox][bed]amix=inputs=2:duration=first:dropout_transition=2,loudnorm=I=-14:TP=-1.5:LRA=11[aout]`,
+  ];
+
+  const filterComplex = [...vFilters, ...aFilters].join(';');
+
+  execFileSync('ffmpeg', [
+    '-y',
+    ...inputArgs,
+    '-filter_complex', filterComplex,
+    '-map', '[vout]',
+    '-map', '[aout]',
+    '-c:v', 'libx264', '-preset', 'medium', '-crf', '20', '-pix_fmt', 'yuv420p', '-r', '30', '-movflags', '+faststart',
+    '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k',
+    '-shortest',
+    mp4Path,
+  ], { stdio: 'inherit' });
 }
 
 async function uploadMp4ToGitHubRelease(mp4Path, title) {
@@ -126,7 +377,7 @@ async function uploadMp4ToGitHubRelease(mp4Path, title) {
     body: JSON.stringify({
       tag_name: tag,
       name: title.slice(0, 80),
-      body: 'Auto-rendered by TubeForge 24/7 Autopilot.',
+      body: 'Auto-produced documentary episode by TubeForge 24/7 Autopilot.',
       draft: false,
       prerelease: false,
     }),
@@ -157,23 +408,37 @@ async function uploadMp4ToGitHubRelease(mp4Path, title) {
 
 async function main() {
   const pastTopics = await fetchRecentReleaseTitles();
-  console.log(`[1/5] Generating unique ${VIDEO_FORMAT} topic, script & SEO for ${CHANNEL_NAME} (avoiding ${pastTopics.length} past episodes)...`);
   const isShort = VIDEO_FORMAT !== 'long-16x9';
+  const sceneCount = isShort ? 7 : 12;
+
+  console.log(`[1/6] Planning real-world documentary case & ${sceneCount} evidence scenes for ${CHANNEL_NAME} (avoiding ${pastTopics.length} past episodes)...`);
   const avoidBlock = pastTopics.length > 0
     ? `DO NOT REPEAT any of these previously covered topics: ${pastTopics.join(' | ')}.`
     : '';
+
   const planRes = await runWithRetryAndFallback(
     ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
-    'script-and-seo',
+    'documentary-storyboard',
     (model) =>
       ai.models.generateContent({
         model,
-        contents: `You are the autonomous 24/7 showrunner for faceless channel "${CHANNEL_NAME}" (${CHANNEL_HANDLE}) in niche: ${CHANNEL_NICHE}.
-Follow the 5-Hour YouTube Automation Course formula: immediate 0-5s tension hook (no "Welcome back"), open curiosity loop, concrete real numbers, punchy CTA mentioning ${CHANNEL_HANDLE}.
-${CUSTOM_TOPIC ? `Focus topic: ${CUSTOM_TOPIC}` : 'Autonomously pick ONE brand-new high-CTR breakout true-story topic with strong global Tier-1 appeal.'}
+        contents: `You are the executive documentary producer for "${CHANNEL_NAME}" (${CHANNEL_HANDLE}) in niche: ${CHANNEL_NICHE}.
+Follow the 5-Hour YouTube Automation Course + elite documentary storytelling formula:
+- Pick ONE real, historically verified true-crime / cyber heist / digital forensics case that ACTUALLY happened in the real world.
+- Immediate 0-4s tension hook with concrete real numbers, city, or year (NEVER say "Welcome back" or "In this video").
+- Sound 100% human, investigative, and grounded like a journalist (avoid robotic AI buzzwords like "delve", "tapestry", "testament", "unravel").
+- End with a sharp twist or punchy CTA mentioning ${CHANNEL_HANDLE}.
+${CUSTOM_TOPIC ? `Focus topic: ${CUSTOM_TOPIC}` : 'Autonomously select a brand-new high-CTR real-world case with global Tier-1 appeal.'}
 ${avoidBlock}
-Format: ${isShort ? '45-second vertical Short/Reel (~105 crisp spoken words)' : '2-minute 16:9 YouTube deep-dive feature (~280 crisp spoken words)'}.
-Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words), script (clean spoken narration only), description (2 engaging SEO paragraphs + subscribe CTA), tags (10 items), hashtags (5 items starting with #), tiktokCaption, instagramCaption, facebookCaption.`,
+Format: ${isShort ? '45-55s vertical Documentary Short/Reel split into EXACTLY 7 visual evidence scenes (~15-18 spoken words per scene)' : '2-minute 16:9 Investigative Documentary split into EXACTLY 12 visual evidence scenes (~22-26 spoken words per scene)'}.
+For EACH scene provide:
+- narration: clean spoken voiceover sentences for that beat
+- searchQuery: specific real-world Wikimedia/Wikipedia photo search (e.g. exact building, bank, headquarters, city, real hardware, courtroom, historical figure)
+- fallbackQuery: broader documentary real-photo search (e.g. "server room rack", "New York financial district night", "bank vault door")
+- evidenceTag: short documentary forensic stamp like "EXHIBIT 01 // DHAKA 2016" or "FORENSIC LOG // 04:12 AM"
+- statCallout: optional bold 1-3 word key fact like "$81 MILLION" or "1 TYPO" (or "" if no stat on this beat)
+- motion: one of "zoom-in", "zoom-out", "pan-left", "pan-right" (alternate so cuts feel human-edited!)
+Return strict JSON.`,
         config: {
           responseMimeType: 'application/json',
           responseSchema: {
@@ -181,32 +446,72 @@ Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words),
             properties: {
               title: { type: Type.STRING },
               thumbnailText: { type: Type.STRING },
-              script: { type: Type.STRING },
               description: { type: Type.STRING },
               tags: { type: Type.ARRAY, items: { type: Type.STRING } },
               hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
               tiktokCaption: { type: Type.STRING },
               instagramCaption: { type: Type.STRING },
               facebookCaption: { type: Type.STRING },
+              scenes: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    narration: { type: Type.STRING },
+                    searchQuery: { type: Type.STRING },
+                    fallbackQuery: { type: Type.STRING },
+                    evidenceTag: { type: Type.STRING },
+                    statCallout: { type: Type.STRING },
+                    motion: { type: Type.STRING },
+                  },
+                  required: ['narration', 'searchQuery', 'fallbackQuery', 'evidenceTag', 'statCallout', 'motion'],
+                },
+              },
             },
-            required: ['title', 'thumbnailText', 'script', 'description', 'tags', 'hashtags', 'tiktokCaption', 'instagramCaption', 'facebookCaption'],
+            required: ['title', 'thumbnailText', 'description', 'tags', 'hashtags', 'tiktokCaption', 'instagramCaption', 'facebookCaption', 'scenes'],
           },
         },
       })
   );
 
   const pkg = JSON.parse(planRes.text);
-  fs.writeFileSync(path.join(OUT_DIR, 'metadata.json'), JSON.stringify(pkg, null, 2));
-  console.log('Selected Topic:', pkg.title);
+  const scenes = Array.isArray(pkg.scenes) && pkg.scenes.length > 0
+    ? pkg.scenes.slice(0, isShort ? 8 : 14)
+    : [{ narration: pkg.description, searchQuery: 'cybersecurity server room', fallbackQuery: 'data center', evidenceTag: 'CASE FILE // 01', statCallout: '', motion: 'zoom-in' }];
+  const fullScript = scenes.map((s) => s.narration.trim()).join(' ');
+  pkg.script = fullScript;
 
-  console.log('[2/5] Synthesizing studio voiceover via Gemini 3.8 TTS...');
+  fs.writeFileSync(path.join(OUT_DIR, 'metadata.json'), JSON.stringify(pkg, null, 2));
+  console.log('Selected Real Case:', pkg.title, `(${scenes.length} documentary scenes)`);
+
+  console.log('[2/6] Gathering real-world archival evidence photographs (Wikipedia & Wikimedia Commons)...');
+  const usedUrls = new Set();
+  const evidencePaths = [];
+  for (let i = 0; i < scenes.length; i++) {
+    const imgPath = await downloadEvidenceImage(scenes[i], i, usedUrls);
+    evidencePaths.push(imgPath);
+  }
+
+  console.log('[3/6] Synthesizing human-paced documentary narration via Gemini 3.8 TTS...');
   const ttsRes = await runWithRetryAndFallback(
     ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'],
     'studio-voiceover',
     (model) =>
       ttsAi.models.generateContent({
         model,
-        contents: [{ role: 'user', parts: [{ text: pkg.script.slice(0, 2600) }] }],
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: fullScript.slice(0, 3200),
+                speechMetadata: {
+                  style: 'Calm, authoritative investigative true-crime documentary narrator with natural human cadence and dramatic pauses',
+                },
+              },
+            ],
+          },
+        ],
         config: {
           responseModalities: ['AUDIO'],
           speechConfig: {
@@ -220,48 +525,51 @@ Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words),
   const wavPath = path.join(OUT_DIR, 'voiceover.wav');
   fs.writeFileSync(wavPath, ensureWavBuffer(Buffer.from(audioBase64, 'base64')));
 
-  const durationSec = parseFloat(
+  const totalDurationSec = parseFloat(
     execFileSync('ffprobe', [
       '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', wavPath,
     ]).toString().trim()
-  ) || 42;
+  ) || 45;
 
-  console.log(`[3/5] Auto-editing ${VIDEO_FORMAT} MP4 (${durationSec.toFixed(1)}s) with burned-in captions via FFmpeg...`);
+  console.log(`[4/6] Rendering ${scenes.length} Ken Burns documentary evidence clips + crossfades + tension underscore (${totalDurationSec.toFixed(1)}s)...`);
   const srtPath = path.join(OUT_DIR, 'captions.srt');
-  writeSrtFromText(pkg.script, durationSec, srtPath);
+  writeSrtFromScenes(scenes, totalDurationSec, srtPath);
+
+  const wordCounts = scenes.map((s) => Math.max(4, String(s.narration || '').trim().split(/\s+/).length));
+  const totalWords = wordCounts.reduce((a, b) => a + b, 0);
+  const xfadeOverlap = 0.35;
+  const targetSum = totalDurationSec + xfadeOverlap * Math.max(0, scenes.length - 1);
+  const clipDurations = wordCounts.map((wc) => Math.max(3.2, (wc / totalWords) * targetSum));
+
+  const clipPaths = [];
+  for (let i = 0; i < scenes.length; i++) {
+    const cp = renderDocumentarySceneClip({
+      imagePath: evidencePaths[i],
+      scene: scenes[i],
+      index: i,
+      durationSec: clipDurations[i],
+      isShort,
+      headline: pkg.thumbnailText,
+    });
+    clipPaths.push(cp);
+  }
 
   const mp4Path = path.join(OUT_DIR, 'zeroday-video.mp4');
-  const dims = isShort ? '1080x1920' : '1920x1080';
-  const safeTitle = pkg.thumbnailText.replace(/[:'"\\%]/g, '').toUpperCase().slice(0, 32);
-
-  const bgImage = path.resolve('assets/bg.jpg');
-  const hasBg = fs.existsSync(bgImage);
-  const inputArgs = hasBg
-    ? ['-loop', '1', '-i', bgImage, '-i', wavPath]
-    : ['-f', 'lavfi', '-i', `color=c=#0B1120:s=${dims}:d=${durationSec.toFixed(2)}`, '-i', wavPath];
-
-  const vf = [
-    hasBg ? `scale=${dims}:force_original_aspect_ratio=increase,crop=${dims},eq=brightness=-0.12:contrast=1.1` : 'null',
-    `drawbox=x=0:y=${isShort ? 160 : 80}:w=iw:h=10:color=#DC2626@0.9:t=fill`,
-    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:text='${safeTitle}':fontcolor=white:fontsize=${isShort ? 64 : 72}:x=(w-text_w)/2:y=${isShort ? 220 : 120}`,
-    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:expansion=none:text='${CHANNEL_HANDLE}':fontcolor=#94A3B8:fontsize=28:x=(w-text_w)/2:y=h-90`,
-    `subtitles=output/captions.srt:force_style='FontName=DejaVu Sans,FontSize=${isShort ? 16 : 20},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Alignment=2,MarginV=${isShort ? 75 : 44}'`,
-  ].join(',');
-
-  // Uses -movflags +faststart & 48kHz AAC stereo so Instagram Reels, YouTube & TikTok accept it cleanly
-  execFileSync('ffmpeg', [
-    '-y', ...inputArgs,
-    '-vf', vf,
-    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-r', '30', '-movflags', '+faststart',
-    '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k', '-shortest',
+  assembleDocumentaryMaster({
+    clipPaths,
+    clipDurations,
+    wavPath,
+    srtPath,
+    totalDurationSec,
+    isShort,
     mp4Path,
-  ], { stdio: 'inherit' });
+  });
 
-  console.log('[4/5] Publishing MP4 to GitHub Release for direct public videoUrl...');
+  console.log('[5/6] Publishing finished documentary MP4 to GitHub Release for direct public videoUrl...');
   const videoUrl = await uploadMp4ToGitHubRelease(mp4Path, pkg.title);
-  console.log('Public MP4 Ready:', videoUrl);
+  console.log('Public Documentary MP4 Ready:', videoUrl);
 
-  console.log('[5/5] Triggering Active Make.com Webhook (Facebook + Instagram Reels + YouTube + Buffer/TikTok)...');
+  console.log('[6/6] Triggering Active Make.com Webhook (Facebook + Instagram Reels + YouTube + Buffer/TikTok)...');
   if (!process.env.MAKE_WEBHOOK_URL) {
     throw new Error('Missing MAKE_WEBHOOK_URL secret in GitHub Repository Secrets.');
   }
@@ -285,7 +593,7 @@ Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words),
     instagramCaption: `${pkg.title}\n\n${pkg.instagramCaption}\n\n${pkg.hashtags.join(' ')}`,
     tiktokCaption: `${pkg.title} — ${pkg.tiktokCaption} ${pkg.hashtags.join(' ')}`,
     thumbnail: { headline: pkg.thumbnailText, metric: 'CASE FILE' },
-    script: pkg.script,
+    script: fullScript,
     socialPosts: [
       { platformId: 'facebook', caption: pkg.facebookCaption, hashtags: pkg.hashtags },
       { platformId: 'instagram', caption: pkg.instagramCaption, hashtags: pkg.hashtags },
@@ -301,7 +609,7 @@ Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words),
   if (!hookRes.ok) {
     throw new Error(`Make.com webhook responded with HTTP ${hookRes.status}`);
   }
-  console.log('SUCCESS! Dispatched MP4 + Metadata to all 4 linked platforms via Make.com.');
+  console.log('SUCCESS! Documentary MP4 + Title/Description dispatched to all 4 linked platforms via Make.com.');
 }
 
 main().catch((err) => {
