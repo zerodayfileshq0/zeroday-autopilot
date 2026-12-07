@@ -10,7 +10,11 @@ const CHANNEL_NAME = process.env.CHANNEL_NAME || "ZeroDay Files";
 const CHANNEL_HANDLE = process.env.CHANNEL_HANDLE || "@ZeroDayFilesHQ";
 const CHANNEL_NICHE = process.env.CHANNEL_NICHE || "True-Crime Cyber Heists, Corporate Data Breaches & Digital Forensics";
 const VOICE_NAME = process.env.VOICE_NAME || "Charon";
-const VIDEO_FORMAT = process.env.VIDEO_FORMAT || 'short-9x16';
+const DEFAULT_VISIBILITY = process.env.DEFAULT_VISIBILITY || "public";
+const EVENT_SCHEDULE = (process.env.GITHUB_EVENT_SCHEDULE || '').trim();
+const LONG_CRON = (process.env.LONG_CRON || '').trim();
+const AUTO_SCHEDULE_FORMAT = EVENT_SCHEDULE && LONG_CRON && EVENT_SCHEDULE === LONG_CRON ? 'long-16x9' : 'short-9x16';
+const VIDEO_FORMAT = process.env.VIDEO_FORMAT || (EVENT_SCHEDULE ? AUTO_SCHEDULE_FORMAT : 'short-9x16');
 const CUSTOM_TOPIC = process.env.CUSTOM_TOPIC || '';
 
 if (!process.env.GEMINI_API_KEY) {
@@ -46,6 +50,22 @@ async function runWithRetryAndFallback(models, label, fn) {
     console.log(`  -> Switching to next fallback model for ${label}...`);
   }
   throw lastErr;
+}
+
+async function fetchRecentReleaseTitles() {
+  const token = process.env.GITHUB_TOKEN;
+  const repo = process.env.GITHUB_REPOSITORY;
+  if (!token || !repo) return [];
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=30`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' },
+    });
+    if (!res.ok) return [];
+    const list = await res.json();
+    return Array.isArray(list) ? list.map((r) => String(r.name || '')).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
 }
 
 function ensureWavBuffer(rawBuf, sampleRate = 24000) {
@@ -136,8 +156,12 @@ async function uploadMp4ToGitHubRelease(mp4Path, title) {
 }
 
 async function main() {
-  console.log(`[1/5] Generating course-aligned topic, script & SEO for ${CHANNEL_NAME}...`);
+  const pastTopics = await fetchRecentReleaseTitles();
+  console.log(`[1/5] Generating unique ${VIDEO_FORMAT} topic, script & SEO for ${CHANNEL_NAME} (avoiding ${pastTopics.length} past episodes)...`);
   const isShort = VIDEO_FORMAT !== 'long-16x9';
+  const avoidBlock = pastTopics.length > 0
+    ? `DO NOT REPEAT any of these previously covered topics: ${pastTopics.join(' | ')}.`
+    : '';
   const planRes = await runWithRetryAndFallback(
     ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
     'script-and-seo',
@@ -146,9 +170,10 @@ async function main() {
         model,
         contents: `You are the autonomous 24/7 showrunner for faceless channel "${CHANNEL_NAME}" (${CHANNEL_HANDLE}) in niche: ${CHANNEL_NICHE}.
 Follow the 5-Hour YouTube Automation Course formula: immediate 0-5s tension hook (no "Welcome back"), open curiosity loop, concrete real numbers, punchy CTA mentioning ${CHANNEL_HANDLE}.
-${CUSTOM_TOPIC ? `Focus topic: ${CUSTOM_TOPIC}` : 'Autonomously pick ONE high-CTR breakout true-story topic with strong global Tier-1 appeal.'}
-Format: ${isShort ? '45-second vertical Short/Reel (~105 crisp spoken words)' : '60-second 16:9 YouTube feature (~145 crisp spoken words)'}.
-Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words), script (clean spoken narration only), description (2 paragraphs + hashtags), tags (10 items), hashtags (5 items starting with #), tiktokCaption, instagramCaption, facebookCaption.`,
+${CUSTOM_TOPIC ? `Focus topic: ${CUSTOM_TOPIC}` : 'Autonomously pick ONE brand-new high-CTR breakout true-story topic with strong global Tier-1 appeal.'}
+${avoidBlock}
+Format: ${isShort ? '45-second vertical Short/Reel (~105 crisp spoken words)' : '2-minute 16:9 YouTube deep-dive feature (~280 crisp spoken words)'}.
+Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words), script (clean spoken narration only), description (2 engaging SEO paragraphs + subscribe CTA), tags (10 items), hashtags (5 items starting with #), tiktokCaption, instagramCaption, facebookCaption.`,
         config: {
           responseMimeType: 'application/json',
           responseSchema: {
@@ -181,7 +206,7 @@ Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words),
     (model) =>
       ttsAi.models.generateContent({
         model,
-        contents: [{ role: 'user', parts: [{ text: pkg.script.slice(0, 1800) }] }],
+        contents: [{ role: 'user', parts: [{ text: pkg.script.slice(0, 2600) }] }],
         config: {
           responseModalities: ['AUDIO'],
           speechConfig: {
@@ -241,18 +266,24 @@ Return strict JSON with: title (<60 chars), thumbnailText (2-3 uppercase words),
     throw new Error('Missing MAKE_WEBHOOK_URL secret in GitHub Repository Secrets.');
   }
 
+  const fullDescription = `${pkg.description}\n\n${pkg.hashtags.join(' ')}`;
   const webhookPayload = {
     event: 'tubeforge.autopilot.ready',
     runId: `gh-${Date.now()}`,
     createdAt: new Date().toISOString(),
     videoUrl,
+    privacyStatus: DEFAULT_VISIBILITY,
     channel: { name: CHANNEL_NAME, handle: CHANNEL_HANDLE },
     format: VIDEO_FORMAT,
     youtube: {
       title: pkg.title,
-      description: `${pkg.description}\n\n${pkg.hashtags.join(' ')}`,
+      description: fullDescription,
       tags: pkg.tags,
+      privacyStatus: DEFAULT_VISIBILITY,
     },
+    facebookText: `${pkg.title}\n\n${pkg.facebookCaption}\n\n${pkg.hashtags.join(' ')}`,
+    instagramCaption: `${pkg.title}\n\n${pkg.instagramCaption}\n\n${pkg.hashtags.join(' ')}`,
+    tiktokCaption: `${pkg.title} — ${pkg.tiktokCaption} ${pkg.hashtags.join(' ')}`,
     thumbnail: { headline: pkg.thumbnailText, metric: 'CASE FILE' },
     script: pkg.script,
     socialPosts: [
