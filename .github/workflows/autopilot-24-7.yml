@@ -1,0 +1,66 @@
+name: "TubeForge 24/7 Autopilot — ZeroDay Files"
+
+on:
+  schedule:
+    # Daily Short + Tue/Fri Long Feature at 18:00 PKT (13:00 UTC)
+    - cron: '0 13 * * *'
+  workflow_dispatch:
+    inputs:
+      custom_topic:
+        description: 'Optional topic override (leave empty for autonomous discovery)'
+        required: false
+        default: ''
+      format:
+        description: 'short-9x16 or long-16x9'
+        required: false
+        default: 'short-9x16'
+
+permissions:
+  contents: write
+
+jobs:
+  produce-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout autopilot repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install FFmpeg & fonts for automated video editing
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run 24/7 Autonomous Video Production, Release Hosting & Make.com 4-Platform Publish
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          CHANNEL_NAME: "ZeroDay Files"
+          CHANNEL_HANDLE: "@ZeroDayFilesHQ"
+          CHANNEL_NICHE: "True-Crime Cyber Heists, Corporate Data Breaches & Digital Forensics"
+          VOICE_NAME: "Charon"
+          TARGET_PLATFORMS: "youtube,tiktok,instagram,facebook"
+          DEFAULT_VISIBILITY: "unlisted"
+          CUSTOM_TOPIC: ${{ github.event.inputs.custom_topic }}
+          VIDEO_FORMAT: ${{ github.event.inputs.format }}
+        run: node scripts/autopilot.mjs
+
+      - name: Archive finished video & SEO metadata artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: autopilot-output-${{ github.run_number }}
+          path: output/
+          retention-days: 7
