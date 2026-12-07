@@ -1,0 +1,12 @@
+{
+  "name": "zeroday-files-autopilot-24-7",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "autopilot": "node scripts/autopilot.mjs"
+  },
+  "dependencies": {
+    "@google/genai": "^3.7.0"
+  }
+}
