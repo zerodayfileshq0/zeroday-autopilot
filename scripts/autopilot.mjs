@@ -27,7 +27,8 @@ if (!process.env.GEMINI_API_KEY) {
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const ttsAi = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, apiVersion: 'v1beta' });
 
-const WIKI_UA = `TubeForgeDocumentaryEngine/2.0 (${CHANNEL_HANDLE}; automated documentary research)`;
+const WIKI_UA = `TubeForgeDocumentaryEngine/2.5 (${CHANNEL_HANDLE}; automated documentary research)`;
+const PEXELS_API_KEY = (process.env.PEXELS_API_KEY || '').trim();
 const FALLBACK_EVIDENCE_QUERIES = [
   'server room data center rack',
   'Wall Street New York financial district night',
@@ -45,7 +46,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function sanitizeDrawtext(str, maxLen = 40) {
   return String(str || '')
-    .replace(/[^a-zA-Z0-9 .,#&$/+\-_|()]/g, '')
+    .replace(/[^a-zA-Z0-9 @.,#&$/+\-_|()]/g, '')
     .replace(/[:'"\\%]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -94,13 +95,65 @@ async function fetchRecentReleaseTitles() {
   }
 }
 
+async function searchPexelsVideo(query, isShort, usedUrls) {
+  if (!PEXELS_API_KEY) return null;
+  const cleanQ = String(query || '').replace(/[^a-zA-Z0-9 -]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleanQ) return null;
+  try {
+    const orientation = isShort ? 'portrait' : 'landscape';
+    const url = `https://api.pexels.com/videos/search?query=${encodeURIComponent(cleanQ)}&orientation=${orientation}&per_page=8&size=medium`;
+    const res = await fetch(url, { headers: { Authorization: PEXELS_API_KEY } });
+    if (!res.ok) return null;
+    const data = await res.json();
+    for (const v of data?.videos || []) {
+      const files = (v.video_files || [])
+        .filter((f) => f.file_type === 'video/mp4' && f.width >= 640 && f.width <= 1920 && f.link)
+        .sort((a, b) => Math.abs((b.width || 0) - 1080) - Math.abs((a.width || 0) - 1080));
+      const pick = files[0];
+      if (pick && !usedUrls.has(pick.link)) {
+        return { url: pick.link, kind: 'video', ext: 'mp4', credit: `Pexels Video #${v.id} (${cleanQ})` };
+      }
+    }
+  } catch {}
+  return null;
+}
+
+async function searchWikimediaVideo(query, usedUrls) {
+  const cleanQ = String(query || '').replace(/[^a-zA-Z0-9 -]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleanQ) return null;
+  try {
+    const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent('filetype:video ' + cleanQ)}&gsrnamespace=6&gsrlimit=8&prop=imageinfo&iiprop=url|size|mime&format=json`;
+    const res = await fetch(url, { headers: { 'User-Agent': WIKI_UA } });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const pages = Object.values(data?.query?.pages || {});
+    for (const p of pages) {
+      const info = p?.imageinfo?.[0];
+      if (!info) continue;
+      const mime = String(info.mime || '');
+      const src = info.url;
+      const size = Number(info.size || 0);
+      if (
+        (mime.includes('webm') || mime.includes('mp4')) &&
+        src && size > 150000 && size < 28 * 1024 * 1024 &&
+        !usedUrls.has(src)
+      ) {
+        const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+        return { url: src, kind: 'video', ext, credit: String(p.title || cleanQ).replace(/^File:/i, '') };
+      }
+    }
+  } catch {}
+  return null;
+}
+
 async function searchWikimediaEvidence(query, usedUrls) {
   const cleanQ = String(query || '').replace(/[^a-zA-Z0-9 -]/g, ' ').replace(/\s+/g, ' ').trim();
   if (!cleanQ) return null;
+  const bannedPattern = /logo|icon|flag|map|coat_of_arms|svg|symbol|diagram|chart|signature|museum|antique|vintage_19|xerox_alto|enigma|statue|painting|drawing|cartoon/i;
 
   // 1) Try Wikipedia lead documentary photograph first (best for real banks, people, landmarks, incidents)
   try {
-    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(cleanQ)}&gsrlimit=4&prop=pageimages&piprop=thumbnail|original&pithumbsize=1600&format=json`;
+    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(cleanQ)}&gsrlimit=5&prop=pageimages&piprop=thumbnail|original&pithumbsize=1600&format=json`;
     const res = await fetch(wikiUrl, { headers: { 'User-Agent': WIKI_UA } });
     if (res.ok) {
       const data = await res.json();
@@ -108,8 +161,8 @@ async function searchWikimediaEvidence(query, usedUrls) {
       for (const p of pages) {
         const src = p?.thumbnail?.source || p?.original?.source;
         const w = p?.thumbnail?.width || p?.original?.width || 0;
-        if (src && w >= 500 && /\.(jpe?g|png)(\?|$)/i.test(src) && !/logo|icon|flag|map|coat_of_arms|svg/i.test(src) && !usedUrls.has(src)) {
-          return { url: src, credit: p.title || cleanQ };
+        if (src && w >= 500 && /\.(jpe?g|png)(\?|$)/i.test(src) && !bannedPattern.test(src) && !bannedPattern.test(p.title || '') && !usedUrls.has(src)) {
+          return { url: src, kind: 'image', ext: src.toLowerCase().includes('.png') ? 'png' : 'jpg', credit: p.title || cleanQ };
         }
       }
     }
@@ -117,7 +170,7 @@ async function searchWikimediaEvidence(query, usedUrls) {
 
   // 2) Search Wikimedia Commons real archival photography
   try {
-    const commonsUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent('filetype:bitmap ' + cleanQ)}&gsrnamespace=6&gsrlimit=10&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=1600&format=json`;
+    const commonsUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent('filetype:bitmap ' + cleanQ)}&gsrnamespace=6&gsrlimit=12&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=1600&format=json`;
     const res = await fetch(commonsUrl, { headers: { 'User-Agent': WIKI_UA } });
     if (res.ok) {
       const data = await res.json();
@@ -132,10 +185,10 @@ async function searchWikimediaEvidence(query, usedUrls) {
         if (
           (mime === 'image/jpeg' || mime === 'image/png') &&
           src && w >= 600 && h >= 400 &&
-          !/logo|icon|flag|symbol|diagram|chart|signature|portrait_placeholder/i.test(p.title || '') &&
+          !bannedPattern.test(p.title || '') &&
           !usedUrls.has(src)
         ) {
-          return { url: src, credit: String(p.title || cleanQ).replace(/^File:/i, '') };
+          return { url: src, kind: 'image', ext: mime === 'image/png' ? 'png' : 'jpg', credit: String(p.title || cleanQ).replace(/^File:/i, '') };
         }
       }
     }
@@ -144,32 +197,45 @@ async function searchWikimediaEvidence(query, usedUrls) {
   return null;
 }
 
-async function downloadEvidenceImage(scene, index, usedUrls) {
-  const candidates = [
+async function downloadEvidenceAsset(scene, index, isShort, usedUrls) {
+  const preferVideo = scene.visualType === 'video_broll';
+  const queries = [
     scene.searchQuery,
     scene.fallbackQuery,
     FALLBACK_EVIDENCE_QUERIES[index % FALLBACK_EVIDENCE_QUERIES.length],
     FALLBACK_EVIDENCE_QUERIES[(index + 3) % FALLBACK_EVIDENCE_QUERIES.length],
   ].filter(Boolean);
 
-  for (const query of candidates) {
-    const found = await searchWikimediaEvidence(query, usedUrls);
-    if (!found) continue;
+  const tryFetchAsset = async (found) => {
+    if (!found) return null;
     try {
-      const imgRes = await fetch(found.url, { headers: { 'User-Agent': WIKI_UA } });
-      if (!imgRes.ok) continue;
-      const buf = Buffer.from(await imgRes.arrayBuffer());
-      if (buf.length < 12000) continue;
-      const ext = found.url.toLowerCase().includes('.png') ? 'png' : 'jpg';
-      const outPath = path.join(MEDIA_DIR, `scene_${index}.${ext}`);
+      const res = await fetch(found.url, { headers: { 'User-Agent': WIKI_UA } });
+      if (!res.ok) return null;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 15000) return null;
+      const outPath = path.join(MEDIA_DIR, `scene_${index}.${found.ext}`);
       fs.writeFileSync(outPath, buf);
-      // Verify image decodes cleanly in FFprobe before using it in render
       execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', outPath]);
       usedUrls.add(found.url);
-      console.log(`  [Evidence ${index + 1}] Real photo downloaded: ${found.credit.slice(0, 60)}`);
-      return outPath;
+      console.log(`  [Evidence ${index + 1}] Real ${found.kind.toUpperCase()} downloaded: ${found.credit.slice(0, 62)}`);
+      return { path: outPath, kind: found.kind };
     } catch {
-      continue;
+      return null;
+    }
+  };
+
+  for (const query of queries) {
+    if (preferVideo) {
+      const pexels = await tryFetchAsset(await searchPexelsVideo(query, isShort, usedUrls));
+      if (pexels) return pexels;
+      const wikiVid = await tryFetchAsset(await searchWikimediaVideo(query, usedUrls));
+      if (wikiVid) return wikiVid;
+    }
+    const wikiImg = await tryFetchAsset(await searchWikimediaEvidence(query, usedUrls));
+    if (wikiImg) return wikiImg;
+    if (!preferVideo) {
+      const pexelsFallback = await tryFetchAsset(await searchPexelsVideo(query, isShort, usedUrls));
+      if (pexelsFallback) return pexelsFallback;
     }
   }
   return null;
@@ -223,7 +289,7 @@ function writeSrtFromScenes(scenes, totalDurationSec, srtPath) {
   fs.writeFileSync(srtPath, body, 'utf8');
 }
 
-function renderDocumentarySceneClip({ imagePath, scene, index, durationSec, isShort, headline }) {
+function renderDocumentarySceneClip({ asset, scene, index, durationSec, isShort, headline }) {
   const outW = isShort ? 1080 : 1920;
   const outH = isShort ? 1920 : 1080;
   const preW = Math.round(outW * 1.18);
@@ -252,48 +318,59 @@ function renderDocumentarySceneClip({ imagePath, scene, index, durationSec, isSh
   const handleSafe = sanitizeDrawtext(CHANNEL_HANDLE, 28);
 
   const filters = [];
-  if (imagePath) {
+  if (asset?.kind === 'video') {
+    filters.push(
+      `scale=${outW}:${outH}:force_original_aspect_ratio=increase`,
+      `crop=${outW}:${outH}`,
+      `fps=${fps}`,
+      `eq=contrast=1.08:saturation=0.82:brightness=-0.06`,
+      `vignette=PI/4.5`
+    );
+  } else if (asset?.kind === 'image') {
     filters.push(
       `scale=${preW}:${preH}:force_original_aspect_ratio=increase`,
       `crop=${preW}:${preH}`,
       `zoompan=z='${zExpr}':x='${xExpr}':y='${yExpr}':d=${frames}:s=${outW}x${outH}:fps=${fps}`,
-      `eq=contrast=1.10:saturation=0.76:brightness=-0.08`,
+      `eq=contrast=1.10:saturation=0.78:brightness=-0.07`,
       `vignette=PI/4.2`,
-      `noise=alls=5:allf=t+u`
+      `noise=alls=4:allf=t+u`
     );
   } else {
-    filters.push(`noise=alls=7:allf=t+u`, `vignette=PI/4`);
+    filters.push(`noise=alls=6:allf=t+u`, `vignette=PI/4`);
   }
 
   // Documentary dark cinematic header & lower gradient bands for human-edited readability
-  const topBarH = isShort ? 260 : 140;
-  const botBarH = isShort ? 520 : 250;
+  const topBarH = isShort ? 250 : 140;
+  const botBarH = isShort ? 500 : 250;
   filters.push(
-    `drawbox=x=0:y=0:w=iw:h=${topBarH}:color=black@0.58:t=fill`,
-    `drawbox=x=0:y=ih-${botBarH}:w=iw:h=${botBarH}:color=black@0.62:t=fill`,
+    `drawbox=x=0:y=0:w=iw:h=${topBarH}:color=black@0.56:t=fill`,
+    `drawbox=x=0:y=ih-${botBarH}:w=iw:h=${botBarH}:color=black@0.60:t=fill`,
     `drawbox=x=${isShort ? 54 : 72}:y=${isShort ? 132 : 54}:w=10:h=44:color=#DC2626@0.95:t=fill`,
-    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf:expansion=none:text='${evidenceTag}':fontcolor=#F8FAFC:fontsize=${isShort ? 26 : 24}:x=${isShort ? 78 : 96}:y=${isShort ? 142 : 64}`,
-    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf:expansion=none:text='REC | ${handleSafe}':fontcolor=#CBD5E1@0.85:fontsize=${isShort ? 22 : 20}:x=w-text_w-${isShort ? 54 : 72}:y=${isShort ? 76 : 66}`
+    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf:expansion=none:text='${evidenceTag}':fontcolor=#F8FAFC:fontsize=${isShort ? 25 : 24}:x=${isShort ? 78 : 96}:y=${isShort ? 142 : 64}`,
+    `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf:expansion=none:text='REC | ${handleSafe}':fontcolor=#CBD5E1@0.88:fontsize=${isShort ? 22 : 20}:x=w-text_w-${isShort ? 54 : 72}:y=${isShort ? 76 : 66}`
   );
 
   if (hookText) {
     filters.push(
-      `drawbox=x=${isShort ? 54 : 180}:y=${isShort ? 280 : 180}:w=iw-${isShort ? 108 : 360}:h=${isShort ? 116 : 112}:color=black@0.72:t=fill`,
-      `drawbox=x=${isShort ? 54 : 180}:y=${isShort ? 280 : 180}:w=iw-${isShort ? 108 : 360}:h=6:color=#DC2626@0.95:t=fill`,
-      `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:text='${hookText}':fontcolor=white:fontsize=${isShort ? 54 : 62}:x=(w-text_w)/2:y=${isShort ? 314 : 210}`
+      `drawbox=x=${isShort ? 54 : 180}:y=${isShort ? 276 : 180}:w=iw-${isShort ? 108 : 360}:h=${isShort ? 116 : 112}:color=black@0.72:t=fill`,
+      `drawbox=x=${isShort ? 54 : 180}:y=${isShort ? 276 : 180}:w=iw-${isShort ? 108 : 360}:h=6:color=#DC2626@0.95:t=fill`,
+      `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:text='${hookText}':fontcolor=white:fontsize=${isShort ? 52 : 62}:x=(w-text_w)/2:y=${isShort ? 310 : 210}`
     );
   } else if (statText) {
-    const statY = isShort ? 310 : 195;
+    const statY = isShort ? 305 : 195;
     filters.push(
       `drawbox=x=${isShort ? 54 : 72}:y=${statY}:w=${isShort ? 440 : 420}:h=84:color=#0F172A@0.82:t=fill`,
       `drawbox=x=${isShort ? 54 : 72}:y=${statY}:w=8:h=84:color=#DC2626@0.95:t=fill`,
-      `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:text='${statText}':fontcolor=#F8FAFC:fontsize=${isShort ? 46 : 44}:x=${isShort ? 80 : 98}:y=${statY + 19}`
+      `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:text='${statText}':fontcolor=#F8FAFC:fontsize=${isShort ? 44 : 44}:x=${isShort ? 80 : 98}:y=${statY + 19}`
     );
   }
 
-  const inputArgs = imagePath
-    ? ['-i', imagePath]
-    : ['-f', 'lavfi', '-i', `color=c=#0B1120:s=${outW}x${outH}:r=${fps}:d=${durationSec.toFixed(2)}`];
+  const inputArgs =
+    asset?.kind === 'video'
+      ? ['-stream_loop', '-1', '-i', asset.path]
+      : asset?.kind === 'image'
+        ? ['-i', asset.path]
+        : ['-f', 'lavfi', '-i', `color=c=#0B1120:s=${outW}x${outH}:r=${fps}:d=${durationSec.toFixed(2)}`];
 
   execFileSync('ffmpeg', [
     '-y', ...inputArgs,
@@ -330,7 +407,7 @@ function assembleDocumentaryMaster({ clipPaths, clipDurations, wavPath, srtPath,
     elapsed = offset + clipDurations[i];
   }
   const videoBeforeSubs = clipPaths.length === 1 ? '[0:v]' : '[vxf]';
-  const subStyle = `FontName=DejaVu Sans,Bold=1,FontSize=${isShort ? 17 : 20},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H90000000,BorderStyle=1,Outline=2.5,Shadow=1,Alignment=2,MarginV=${isShort ? 78 : 42}`;
+  const subStyle = `FontName=DejaVu Sans,Bold=1,FontSize=${isShort ? 15 : 19},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H90000000,BorderStyle=1,Outline=2.5,Shadow=1,Alignment=2,MarginV=${isShort ? 78 : 42}`;
   vFilters.push(`${videoBeforeSubs}subtitles=output/captions.srt:force_style='${subStyle}'[vout]`);
 
   // Subtle dark investigative underscore drone mixed quietly (-24dB) under broadcast-normalized voiceover
@@ -433,8 +510,9 @@ ${avoidBlock}
 Format: ${isShort ? '45-55s vertical Documentary Short/Reel split into EXACTLY 7 visual evidence scenes (~15-18 spoken words per scene)' : '2-minute 16:9 Investigative Documentary split into EXACTLY 12 visual evidence scenes (~22-26 spoken words per scene)'}.
 For EACH scene provide:
 - narration: clean spoken voiceover sentences for that beat
-- searchQuery: specific real-world Wikimedia/Wikipedia photo search (e.g. exact building, bank, headquarters, city, real hardware, courtroom, historical figure)
-- fallbackQuery: broader documentary real-photo search (e.g. "server room rack", "New York financial district night", "bank vault door")
+- visualType: use "historical_photo" when showing a specific real place, building, bank, or person from the case, and "video_broll" when showing live-action scenes (like typing on laptop, ATM cash, CCTV surveillance, server lights, police cars, city skyline at night)
+- searchQuery: 2-4 crisp English words that EXACTLY match the spoken line (for historical_photo: exact real landmark/organization/city; for video_broll: clean cinematic action like "ATM machine cash", "hacker typing dark room", "server room lights", "security camera cctv")
+- fallbackQuery: broader modern documentary query (e.g. "modern data center", "New York financial district night", "bank vault steel door")
 - evidenceTag: short documentary forensic stamp like "EXHIBIT 01 // DHAKA 2016" or "FORENSIC LOG // 04:12 AM"
 - statCallout: optional bold 1-3 word key fact like "$81 MILLION" or "1 TYPO" (or "" if no stat on this beat)
 - motion: one of "zoom-in", "zoom-out", "pan-left", "pan-right" (alternate so cuts feel human-edited!)
@@ -458,13 +536,14 @@ Return strict JSON.`,
                   type: Type.OBJECT,
                   properties: {
                     narration: { type: Type.STRING },
+                    visualType: { type: Type.STRING },
                     searchQuery: { type: Type.STRING },
                     fallbackQuery: { type: Type.STRING },
                     evidenceTag: { type: Type.STRING },
                     statCallout: { type: Type.STRING },
                     motion: { type: Type.STRING },
                   },
-                  required: ['narration', 'searchQuery', 'fallbackQuery', 'evidenceTag', 'statCallout', 'motion'],
+                  required: ['narration', 'visualType', 'searchQuery', 'fallbackQuery', 'evidenceTag', 'statCallout', 'motion'],
                 },
               },
             },
@@ -477,19 +556,19 @@ Return strict JSON.`,
   const pkg = JSON.parse(planRes.text);
   const scenes = Array.isArray(pkg.scenes) && pkg.scenes.length > 0
     ? pkg.scenes.slice(0, isShort ? 8 : 14)
-    : [{ narration: pkg.description, searchQuery: 'cybersecurity server room', fallbackQuery: 'data center', evidenceTag: 'CASE FILE // 01', statCallout: '', motion: 'zoom-in' }];
+    : [{ narration: pkg.description, visualType: 'video_broll', searchQuery: 'cybersecurity server room', fallbackQuery: 'data center', evidenceTag: 'CASE FILE // 01', statCallout: '', motion: 'zoom-in' }];
   const fullScript = scenes.map((s) => s.narration.trim()).join(' ');
   pkg.script = fullScript;
 
   fs.writeFileSync(path.join(OUT_DIR, 'metadata.json'), JSON.stringify(pkg, null, 2));
-  console.log('Selected Real Case:', pkg.title, `(${scenes.length} documentary scenes)`);
+  console.log('Selected Real Case:', pkg.title, `(${scenes.length} documentary scenes, Pexels B-roll: ${PEXELS_API_KEY ? 'ENABLED' : 'Wikimedia fallback'})`);
 
-  console.log('[2/6] Gathering real-world archival evidence photographs (Wikipedia & Wikimedia Commons)...');
+  console.log('[2/6] Gathering real-world documentary video clips & archival evidence photos...');
   const usedUrls = new Set();
-  const evidencePaths = [];
+  const evidenceAssets = [];
   for (let i = 0; i < scenes.length; i++) {
-    const imgPath = await downloadEvidenceImage(scenes[i], i, usedUrls);
-    evidencePaths.push(imgPath);
+    const asset = await downloadEvidenceAsset(scenes[i], i, isShort, usedUrls);
+    evidenceAssets.push(asset);
   }
 
   console.log('[3/6] Synthesizing human-paced documentary narration via Gemini 3.8 TTS...');
@@ -531,7 +610,7 @@ Return strict JSON.`,
     ]).toString().trim()
   ) || 45;
 
-  console.log(`[4/6] Rendering ${scenes.length} Ken Burns documentary evidence clips + crossfades + tension underscore (${totalDurationSec.toFixed(1)}s)...`);
+  console.log(`[4/6] Rendering ${scenes.length} documentary video/photo scenes + crossfades + tension underscore (${totalDurationSec.toFixed(1)}s)...`);
   const srtPath = path.join(OUT_DIR, 'captions.srt');
   writeSrtFromScenes(scenes, totalDurationSec, srtPath);
 
@@ -544,7 +623,7 @@ Return strict JSON.`,
   const clipPaths = [];
   for (let i = 0; i < scenes.length; i++) {
     const cp = renderDocumentarySceneClip({
-      imagePath: evidencePaths[i],
+      asset: evidenceAssets[i],
       scene: scenes[i],
       index: i,
       durationSec: clipDurations[i],
@@ -569,7 +648,7 @@ Return strict JSON.`,
   const videoUrl = await uploadMp4ToGitHubRelease(mp4Path, pkg.title);
   console.log('Public Documentary MP4 Ready:', videoUrl);
 
-  console.log('[6/6] Triggering Active Make.com Webhook (Facebook + Instagram Reels + YouTube + Buffer/TikTok)...');
+  console.log('[6/6] Triggering Active Make.com Webhook (Facebook + Instagram Reels + YouTube)...');
   if (!process.env.MAKE_WEBHOOK_URL) {
     throw new Error('Missing MAKE_WEBHOOK_URL secret in GitHub Repository Secrets.');
   }
@@ -609,7 +688,7 @@ Return strict JSON.`,
   if (!hookRes.ok) {
     throw new Error(`Make.com webhook responded with HTTP ${hookRes.status}`);
   }
-  console.log('SUCCESS! Documentary MP4 + Title/Description dispatched to all 4 linked platforms via Make.com.');
+  console.log('SUCCESS! Documentary MP4 + Title/Description dispatched to all linked platforms via Make.com.');
 }
 
 main().catch((err) => {
