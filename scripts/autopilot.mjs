@@ -55,26 +55,32 @@ function sanitizeDrawtext(str, maxLen = 40) {
 
 async function runWithRetryAndFallback(models, label, fn) {
   let lastErr;
-  for (const model of models) {
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        console.log(`  -> Trying ${label} with ${model} (attempt ${attempt}/3)...`);
-        return await fn(model);
-      } catch (err) {
-        lastErr = err;
-        const status = err?.status || err?.code || '';
-        const msg = String(err?.message || err);
-        const retryable = status === 503 || status === 429 || status === 500 || /503|429|UNAVAILABLE|high demand|overloaded|fetch failed/i.test(msg);
-        console.warn(`  !! ${model} failed (attempt ${attempt}/3): ${msg.slice(0, 180)}`);
-        if (!retryable) break;
-        if (attempt < 3) {
-          const waitSec = attempt * 8;
-          console.log(`  -> Waiting ${waitSec}s before retry...`);
-          await sleep(waitSec * 1000);
+  for (let round = 1; round <= 2; round++) {
+    for (const model of models) {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          console.log(`  -> Trying ${label} with ${model} (round ${round}/2, attempt ${attempt}/3)...`);
+          return await fn(model);
+        } catch (err) {
+          lastErr = err;
+          const status = err?.status || err?.code || '';
+          const msg = String(err?.message || err);
+          const retryable = status === 503 || status === 429 || status === 500 || /503|429|UNAVAILABLE|high demand|overloaded|fetch failed/i.test(msg);
+          console.warn(`  !! ${model} failed (attempt ${attempt}/3): ${msg.slice(0, 180)}`);
+          if (!retryable) break;
+          if (attempt < 3) {
+            const waitSec = attempt * 12;
+            console.log(`  -> Waiting ${waitSec}s before retry...`);
+            await sleep(waitSec * 1000);
+          }
         }
       }
+      console.log(`  -> Switching to next fallback model for ${label}...`);
     }
-    console.log(`  -> Switching to next fallback model for ${label}...`);
+    if (round < 2) {
+      console.log(`  -> High demand spike detected; cooling down 35s before round 2...`);
+      await sleep(35000);
+    }
   }
   throw lastErr;
 }
