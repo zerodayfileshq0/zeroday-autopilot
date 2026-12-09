@@ -15,8 +15,8 @@ const CHANNEL_NICHE = process.env.CHANNEL_NICHE || "True-Crime Cyber Heists, Cor
 const VOICE_NAME = process.env.VOICE_NAME || "Charon";
 const DEFAULT_VISIBILITY = process.env.DEFAULT_VISIBILITY || "public";
 const EVENT_SCHEDULE = (process.env.GITHUB_EVENT_SCHEDULE || '').trim();
-const LONG_CRON = (process.env.LONG_CRON || '').trim();
-const AUTO_SCHEDULE_FORMAT = EVENT_SCHEDULE && LONG_CRON && EVENT_SCHEDULE === LONG_CRON ? 'long-16x9' : 'short-9x16';
+const LONG_CRONS = (process.env.LONG_CRONS || process.env.LONG_CRON || '').split(',').map((s) => s.trim()).filter(Boolean);
+const AUTO_SCHEDULE_FORMAT = EVENT_SCHEDULE && LONG_CRONS.includes(EVENT_SCHEDULE) ? 'long-16x9' : 'short-9x16';
 const VIDEO_FORMAT = process.env.VIDEO_FORMAT || (EVENT_SCHEDULE ? AUTO_SCHEDULE_FORMAT : 'short-9x16');
 const CUSTOM_TOPIC = process.env.CUSTOM_TOPIC || '';
 
@@ -55,11 +55,11 @@ function sanitizeDrawtext(str, maxLen = 40) {
 
 async function runWithRetryAndFallback(models, label, fn) {
   let lastErr;
-  for (let round = 1; round <= 2; round++) {
+  for (let round = 1; round <= 4; round++) {
     for (const model of models) {
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          console.log(`  -> Trying ${label} with ${model} (round ${round}/2, attempt ${attempt}/3)...`);
+          console.log(`  -> Trying ${label} with ${model} (round ${round}/4, attempt ${attempt}/3)...`);
           return await fn(model);
         } catch (err) {
           lastErr = err;
@@ -69,7 +69,7 @@ async function runWithRetryAndFallback(models, label, fn) {
           console.warn(`  !! ${model} failed (attempt ${attempt}/3): ${msg.slice(0, 180)}`);
           if (!retryable) break;
           if (attempt < 3) {
-            const waitSec = attempt * 12;
+            const waitSec = attempt * 15 + Math.floor(Math.random() * 5);
             console.log(`  -> Waiting ${waitSec}s before retry...`);
             await sleep(waitSec * 1000);
           }
@@ -77,15 +77,16 @@ async function runWithRetryAndFallback(models, label, fn) {
       }
       console.log(`  -> Switching to next fallback model for ${label}...`);
     }
-    if (round < 2) {
-      console.log(`  -> High demand spike detected; cooling down 35s before round 2...`);
-      await sleep(35000);
+    if (round < 4) {
+      const coolSec = 40 + round * 15;
+      console.log(`  -> High demand spike detected; cooling down ${coolSec}s before round ${round + 1}/4...`);
+      await sleep(coolSec * 1000);
     }
   }
   throw lastErr;
 }
 
-async function fetchRecentReleaseTitles() {
+async function fetchRecentReleases() {
   const token = process.env.GITHUB_TOKEN;
   const repo = process.env.GITHUB_REPOSITORY;
   if (!token || !repo) return [];
@@ -95,10 +96,25 @@ async function fetchRecentReleaseTitles() {
     });
     if (!res.ok) return [];
     const list = await res.json();
-    return Array.isArray(list) ? list.map((r) => String(r.name || '')).filter(Boolean) : [];
+    return Array.isArray(list) ? list : [];
   } catch {
     return [];
   }
+}
+
+async function fetchRecentReleaseTitles(releases) {
+  return (releases || []).map((r) => String(r.name || '')).filter(Boolean);
+}
+
+function alreadyPublishedFormatRecently(releases, isShort, hoursWindow = 14) {
+  const prefix = isShort ? 'short-' : 'long-';
+  const cutoffMs = Date.now() - hoursWindow * 3600 * 1000;
+  return (releases || []).some((r) => {
+    const createdMs = Date.parse(r.created_at || '');
+    if (!Number.isFinite(createdMs) || createdMs < cutoffMs) return false;
+    const tag = String(r.tag_name || '');
+    return tag.startsWith(prefix) || (isShort && tag.startsWith('episode-'));
+  });
 }
 
 async function searchPexelsVideo(query, isShort, usedUrls) {
@@ -443,13 +459,13 @@ function assembleDocumentaryMaster({ clipPaths, clipDurations, wavPath, srtPath,
   ], { stdio: 'inherit' });
 }
 
-async function uploadMp4ToGitHubRelease(mp4Path, title) {
+async function uploadMp4ToGitHubRelease(mp4Path, title, isShort) {
   const token = process.env.GITHUB_TOKEN;
   const repo = process.env.GITHUB_REPOSITORY;
   if (!token || !repo) {
     throw new Error('GITHUB_TOKEN or GITHUB_REPOSITORY not available.');
   }
-  const tag = `episode-${process.env.GITHUB_RUN_NUMBER || Date.now()}-${Date.now().toString().slice(-4)}`;
+  const tag = `${isShort ? 'short' : 'long'}-ep-${process.env.GITHUB_RUN_NUMBER || Date.now()}-${Date.now().toString().slice(-4)}`;
   const createRes = await fetch(`https://api.github.com/repos/${repo}/releases`, {
     method: 'POST',
     headers: {
@@ -490,8 +506,13 @@ async function uploadMp4ToGitHubRelease(mp4Path, title) {
 }
 
 async function main() {
-  const pastTopics = await fetchRecentReleaseTitles();
+  const recentReleases = await fetchRecentReleases();
+  const pastTopics = await fetchRecentReleaseTitles(recentReleases);
   const isShort = VIDEO_FORMAT !== 'long-16x9';
+  if (EVENT_SCHEDULE && alreadyPublishedFormatRecently(recentReleases, isShort, 14)) {
+    console.log(`[SKIP] A ${VIDEO_FORMAT} episode was already published within the last 14 hours. Backup retry slot not needed!`);
+    return;
+  }
   const sceneCount = isShort ? 7 : 12;
 
   console.log(`[1/6] Planning real-world documentary case & ${sceneCount} evidence scenes for ${CHANNEL_NAME} (avoiding ${pastTopics.length} past episodes)...`);
@@ -651,7 +672,7 @@ Return strict JSON.`,
   });
 
   console.log('[5/6] Publishing finished documentary MP4 to GitHub Release for direct public videoUrl...');
-  const videoUrl = await uploadMp4ToGitHubRelease(mp4Path, pkg.title);
+  const videoUrl = await uploadMp4ToGitHubRelease(mp4Path, pkg.title, isShort);
   console.log('Public Documentary MP4 Ready:', videoUrl);
 
   console.log('[6/6] Triggering Active Make.com Webhook (Facebook + Instagram Reels + YouTube)...');
