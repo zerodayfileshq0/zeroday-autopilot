@@ -2,14 +2,18 @@ name: "TubeForge 24/7 Autopilot — ZeroDay Files"
 
 on:
   schedule:
-    # Daily Viral Short/Reel (Off-Minute Primary): Daily Short + Tue/Fri Long Feature at 10:00 PKT (05:00 UTC)
+    # STAGE 1 (Off-Peak Produce — Zero 503): Daily Short (Daily Short + Tue/Fri Long Feature at 10:00 PKT (05:00 UTC))
     - cron: '27 5 * * *'
-    # Daily Short Auto-Recovery Backup (+4h — auto-skips if primary already succeeded!)
+    # STAGE 1 Backup (+4h — auto-skips if already produced)
     - cron: '17 9 * * *'
-    # Twice-Weekly High-RPM Long Feature (Tue & Fri, 16:9 Deep-Dive)
+    # STAGE 2 (UK 5:00 PM / USA 12:00 PM EST Live Publish — Instant, Zero Gemini!)
+    - cron: '0 17 * * *'
+    # STAGE 1 (Off-Peak Produce): Tue & Fri 16:9 Long Feature
     - cron: '43 8 * * 2,5'
-    # Twice-Weekly Long Auto-Recovery Backup (+4h — auto-skips if primary already succeeded!)
+    # STAGE 1 Backup (+4h — auto-skips if already produced)
     - cron: '37 12 * * 2,5'
+    # STAGE 2 (UK 7:15 PM / USA 2:15 PM EST Live Publish — Instant, Zero Gemini!)
+    - cron: '15 19 * * 2,5'
   workflow_dispatch:
     inputs:
       custom_topic:
@@ -39,14 +43,16 @@ jobs:
           node-version: '22'
 
       - name: Install FFmpeg & fonts for automated video editing
+        if: github.event.schedule != '0 17 * * *' && github.event.schedule != '15 19 * * 2,5'
         run: |
           sudo apt-get update -y
           sudo apt-get install -y ffmpeg fonts-dejavu-core
 
       - name: Install dependencies
+        if: github.event.schedule != '0 17 * * *' && github.event.schedule != '15 19 * * 2,5'
         run: npm install
 
-      - name: Run 24/7 Autonomous Video Production, Release Hosting & Make.com Publish
+      - name: Run 24/7 Off-Peak Production & UK/USA Prime-Time Publish
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
@@ -55,7 +61,8 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
           GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
-          LONG_CRONS: "43 8 * * 2,5,37 12 * * 2,5"
+          LONG_CRONS: "43 8 * * 2,5,37 12 * * 2,5,15 19 * * 2,5"
+          PUBLISH_CRONS: "0 17 * * *,15 19 * * 2,5"
           CHANNEL_NAME: "ZeroDay Files"
           CHANNEL_HANDLE: "@ZeroDayFilesHQ"
           CHANNEL_NICHE: "True-Crime Cyber Heists, Corporate Data Breaches & Digital Forensics"
@@ -67,7 +74,7 @@ jobs:
         run: node scripts/autopilot.mjs
 
       - name: Archive finished video & SEO metadata artifact
-        if: always()
+        if: always() && github.event.schedule != '0 17 * * *' && github.event.schedule != '15 19 * * 2,5'
         uses: actions/upload-artifact@v4
         with:
           name: autopilot-output-${{ github.run_number }}
