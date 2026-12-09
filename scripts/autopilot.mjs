@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { GoogleGenAI, Type } from '@google/genai';
 
 const OUT_DIR = path.resolve('output');
 const MEDIA_DIR = path.join(OUT_DIR, 'evidence');
@@ -16,18 +15,13 @@ const VOICE_NAME = process.env.VOICE_NAME || "Charon";
 const DEFAULT_VISIBILITY = process.env.DEFAULT_VISIBILITY || "public";
 const EVENT_SCHEDULE = (process.env.GITHUB_EVENT_SCHEDULE || '').trim();
 const LONG_CRONS = (process.env.LONG_CRONS || process.env.LONG_CRON || '').split(',').map((s) => s.trim()).filter(Boolean);
+const PUBLISH_CRONS = (process.env.PUBLISH_CRONS || '').split(',').map((s) => s.trim()).filter(Boolean);
+const IS_PRIME_PUBLISH_RUN = Boolean(EVENT_SCHEDULE && PUBLISH_CRONS.includes(EVENT_SCHEDULE));
 const AUTO_SCHEDULE_FORMAT = EVENT_SCHEDULE && LONG_CRONS.includes(EVENT_SCHEDULE) ? 'long-16x9' : 'short-9x16';
 const VIDEO_FORMAT = process.env.VIDEO_FORMAT || (EVENT_SCHEDULE ? AUTO_SCHEDULE_FORMAT : 'short-9x16');
 const CUSTOM_TOPIC = process.env.CUSTOM_TOPIC || '';
 
-if (!process.env.GEMINI_API_KEY) {
-  throw new Error('Missing GEMINI_API_KEY secret in GitHub Repository Secrets.');
-}
-
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const ttsAi = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, apiVersion: 'v1beta' });
-
-const WIKI_UA = `TubeForgeDocumentaryEngine/2.5 (${CHANNEL_HANDLE}; automated documentary research)`;
+const WIKI_UA = `TubeForgeDocumentaryEngine/3.0 (${CHANNEL_HANDLE}; automated documentary research)`;
 const PEXELS_API_KEY = (process.env.PEXELS_API_KEY || '').trim();
 const FALLBACK_EVIDENCE_QUERIES = [
   'server room data center rack',
@@ -459,13 +453,14 @@ function assembleDocumentaryMaster({ clipPaths, clipDurations, wavPath, srtPath,
   ], { stdio: 'inherit' });
 }
 
-async function uploadMp4ToGitHubRelease(mp4Path, title, isShort) {
+async function uploadReleaseBundle({ mp4Path, title, isShort, queueForPrimeTime, buildPayload }) {
   const token = process.env.GITHUB_TOKEN;
   const repo = process.env.GITHUB_REPOSITORY;
   if (!token || !repo) {
     throw new Error('GITHUB_TOKEN or GITHUB_REPOSITORY not available.');
   }
   const tag = `${isShort ? 'short' : 'long'}-ep-${process.env.GITHUB_RUN_NUMBER || Date.now()}-${Date.now().toString().slice(-4)}`;
+  const statusMarker = queueForPrimeTime ? 'STATUS:QUEUED_FOR_UK_USA_PRIME' : 'STATUS:PUBLISHED_IMMEDIATE';
   const createRes = await fetch(`https://api.github.com/repos/${repo}/releases`, {
     method: 'POST',
     headers: {
@@ -476,7 +471,7 @@ async function uploadMp4ToGitHubRelease(mp4Path, title, isShort) {
     body: JSON.stringify({
       tag_name: tag,
       name: title.slice(0, 80),
-      body: 'Auto-produced documentary episode by TubeForge 24/7 Autopilot.',
+      body: `${statusMarker}\nAuto-produced documentary episode by TubeForge 24/7 Autopilot.`,
       draft: false,
       prerelease: false,
     }),
@@ -502,17 +497,103 @@ async function uploadMp4ToGitHubRelease(mp4Path, title, isShort) {
     throw new Error(`GitHub Release asset upload failed: ${assetRes.status} ${await assetRes.text()}`);
   }
   const asset = await assetRes.json();
-  return String(asset.browser_download_url);
+  const videoUrl = String(asset.browser_download_url);
+  const webhookPayload = buildPayload(videoUrl);
+
+  // Attach webhook-payload.json so Stage 2 (UK+USA Prime-Time Publish) can fire instantly with ZERO Gemini calls
+  const payloadRes = await fetch(`${uploadBase}?name=webhook-payload.json`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(webhookPayload, null, 2),
+  });
+  if (!payloadRes.ok) {
+    throw new Error(`GitHub Release payload upload failed: ${payloadRes.status} ${await payloadRes.text()}`);
+  }
+
+  return { videoUrl, webhookPayload, releaseId: release.id };
+}
+
+async function dispatchQueuedPrimeTimeRelease(recentReleases, isShort) {
+  const token = process.env.GITHUB_TOKEN;
+  const repo = process.env.GITHUB_REPOSITORY;
+  if (!process.env.MAKE_WEBHOOK_URL) {
+    throw new Error('Missing MAKE_WEBHOOK_URL secret in GitHub Repository Secrets.');
+  }
+  const prefix = isShort ? 'short-' : 'long-';
+  const queued = (recentReleases || []).find(
+    (r) =>
+      String(r.tag_name || '').startsWith(prefix) &&
+      String(r.body || '').includes('STATUS:QUEUED_FOR_UK_USA_PRIME')
+  );
+  if (!queued) {
+    console.log(`[UK/USA PRIME PUBLISH] No queued ${VIDEO_FORMAT} episode waiting to publish right now.`);
+    return;
+  }
+  const payloadAsset = (queued.assets || []).find((a) => a.name === 'webhook-payload.json');
+  if (!payloadAsset?.browser_download_url) {
+    throw new Error(`Queued release ${queued.tag_name} is missing webhook-payload.json.`);
+  }
+  console.log(`[UK/USA PRIME PUBLISH] Dispatching pre-rendered episode "${queued.name}" at UK/USA peak hour...`);
+  const payloadRes = await fetch(payloadAsset.browser_download_url);
+  if (!payloadRes.ok) {
+    throw new Error(`Failed to download queued payload: HTTP ${payloadRes.status}`);
+  }
+  const webhookPayload = await payloadRes.json();
+  webhookPayload.createdAt = new Date().toISOString();
+
+  const hookRes = await fetch(process.env.MAKE_WEBHOOK_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(webhookPayload),
+  });
+  if (!hookRes.ok) {
+    throw new Error(`Make.com webhook responded with HTTP ${hookRes.status}`);
+  }
+
+  if (token && repo && queued.id) {
+    await fetch(`https://api.github.com/repos/${repo}/releases/${queued.id}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        body: `STATUS:PUBLISHED_UK_USA_PRIME (${new Date().toISOString()})\nPublished live at UK/USA prime time by TubeForge 24/7 Autopilot.`,
+      }),
+    });
+  }
+  console.log(`SUCCESS! Published "${queued.name}" LIVE across all linked platforms at UK/USA Prime Time!`);
 }
 
 async function main() {
   const recentReleases = await fetchRecentReleases();
-  const pastTopics = await fetchRecentReleaseTitles(recentReleases);
   const isShort = VIDEO_FORMAT !== 'long-16x9';
-  if (EVENT_SCHEDULE && alreadyPublishedFormatRecently(recentReleases, isShort, 14)) {
-    console.log(`[SKIP] A ${VIDEO_FORMAT} episode was already published within the last 14 hours. Backup retry slot not needed!`);
+
+  // STAGE 2: Instant UK + USA Prime-Time Dispatch (Zero Gemini API calls -> 0% 503 risk!)
+  if (IS_PRIME_PUBLISH_RUN) {
+    await dispatchQueuedPrimeTimeRelease(recentReleases, isShort);
     return;
   }
+
+  // STAGE 1: Off-Peak Autonomous Video Production
+  if (EVENT_SCHEDULE && alreadyPublishedFormatRecently(recentReleases, isShort, 14)) {
+    console.log(`[SKIP] A ${VIDEO_FORMAT} episode was already produced within the last 14 hours. Backup retry slot not needed!`);
+    return;
+  }
+
+  if (!process.env.GEMINI_API_KEY) {
+    throw new Error('Missing GEMINI_API_KEY secret in GitHub Repository Secrets.');
+  }
+  const { GoogleGenAI, Type } = await import('@google/genai');
+  const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  const ttsAi = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, apiVersion: 'v1beta' });
+
+  const pastTopics = await fetchRecentReleaseTitles(recentReleases);
   const sceneCount = isShort ? 7 : 12;
 
   console.log(`[1/6] Planning real-world documentary case & ${sceneCount} evidence scenes for ${CHANNEL_NAME} (avoiding ${pastTopics.length} past episodes)...`);
@@ -671,41 +752,52 @@ Return strict JSON.`,
     mp4Path,
   });
 
-  console.log('[5/6] Publishing finished documentary MP4 to GitHub Release for direct public videoUrl...');
-  const videoUrl = await uploadMp4ToGitHubRelease(mp4Path, pkg.title, isShort);
+  const queueForPrimeTime = Boolean(EVENT_SCHEDULE);
+  const fullDescription = `${pkg.description}\n\n${pkg.hashtags.join(' ')}`;
+
+  console.log(`[5/6] Uploading finished documentary MP4 + metadata to GitHub Release (${queueForPrimeTime ? 'Queued for UK/USA Prime Time' : 'Immediate Live Publish'})...`);
+  const { videoUrl, webhookPayload } = await uploadReleaseBundle({
+    mp4Path,
+    title: pkg.title,
+    isShort,
+    queueForPrimeTime,
+    buildPayload: (url) => ({
+      event: 'tubeforge.autopilot.ready',
+      runId: `gh-${Date.now()}`,
+      createdAt: new Date().toISOString(),
+      videoUrl: url,
+      privacyStatus: DEFAULT_VISIBILITY,
+      channel: { name: CHANNEL_NAME, handle: CHANNEL_HANDLE },
+      format: VIDEO_FORMAT,
+      youtube: {
+        title: pkg.title,
+        description: fullDescription,
+        tags: pkg.tags,
+        privacyStatus: DEFAULT_VISIBILITY,
+      },
+      facebookText: `${pkg.title}\n\n${pkg.facebookCaption}\n\n${pkg.hashtags.join(' ')}`,
+      instagramCaption: `${pkg.title}\n\n${pkg.instagramCaption}\n\n${pkg.hashtags.join(' ')}`,
+      tiktokCaption: `${pkg.title} — ${pkg.tiktokCaption} ${pkg.hashtags.join(' ')}`,
+      thumbnail: { headline: pkg.thumbnailText, metric: 'CASE FILE' },
+      script: fullScript,
+      socialPosts: [
+        { platformId: 'facebook', caption: pkg.facebookCaption, hashtags: pkg.hashtags },
+        { platformId: 'instagram', caption: pkg.instagramCaption, hashtags: pkg.hashtags },
+        { platformId: 'tiktok', caption: pkg.tiktokCaption, hashtags: pkg.hashtags },
+      ],
+    }),
+  });
   console.log('Public Documentary MP4 Ready:', videoUrl);
 
-  console.log('[6/6] Triggering Active Make.com Webhook (Facebook + Instagram Reels + YouTube)...');
+  if (queueForPrimeTime) {
+    console.log('[6/6] QUEUED! Video is 100% rendered & ready — Stage 2 will automatically publish it LIVE at UK 5:00 PM / USA 12:00 PM EST (Shorts) or UK 7:15 PM / USA 2:15 PM EST (Long) with ZERO 503 risk!');
+    return;
+  }
+
+  console.log('[6/6] Manual run detected — triggering Active Make.com Webhook immediately...');
   if (!process.env.MAKE_WEBHOOK_URL) {
     throw new Error('Missing MAKE_WEBHOOK_URL secret in GitHub Repository Secrets.');
   }
-
-  const fullDescription = `${pkg.description}\n\n${pkg.hashtags.join(' ')}`;
-  const webhookPayload = {
-    event: 'tubeforge.autopilot.ready',
-    runId: `gh-${Date.now()}`,
-    createdAt: new Date().toISOString(),
-    videoUrl,
-    privacyStatus: DEFAULT_VISIBILITY,
-    channel: { name: CHANNEL_NAME, handle: CHANNEL_HANDLE },
-    format: VIDEO_FORMAT,
-    youtube: {
-      title: pkg.title,
-      description: fullDescription,
-      tags: pkg.tags,
-      privacyStatus: DEFAULT_VISIBILITY,
-    },
-    facebookText: `${pkg.title}\n\n${pkg.facebookCaption}\n\n${pkg.hashtags.join(' ')}`,
-    instagramCaption: `${pkg.title}\n\n${pkg.instagramCaption}\n\n${pkg.hashtags.join(' ')}`,
-    tiktokCaption: `${pkg.title} — ${pkg.tiktokCaption} ${pkg.hashtags.join(' ')}`,
-    thumbnail: { headline: pkg.thumbnailText, metric: 'CASE FILE' },
-    script: fullScript,
-    socialPosts: [
-      { platformId: 'facebook', caption: pkg.facebookCaption, hashtags: pkg.hashtags },
-      { platformId: 'instagram', caption: pkg.instagramCaption, hashtags: pkg.hashtags },
-      { platformId: 'tiktok', caption: pkg.tiktokCaption, hashtags: pkg.hashtags },
-    ],
-  };
 
   const hookRes = await fetch(process.env.MAKE_WEBHOOK_URL, {
     method: 'POST',
